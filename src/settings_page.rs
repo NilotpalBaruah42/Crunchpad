@@ -640,7 +640,20 @@ impl SettingsPage {
             let mut ry = top_y + s(26.0);
             gfx.draw_text("About this app", rx, ry, right_col_w, s(24.0), "Segoe UI", s(13.5), true, pal.text, 255, HAlign::Left, false);
             ry += s(26.0);
-            gfx.draw_text("CrunchPad 0.2.0", rx, ry, right_col_w, s(20.0), "Segoe UI", s(12.2), false, pal.text_secondary, 255, HAlign::Left, false);
+            gfx.draw_text(
+                concat!("CrunchPad ", env!("CARGO_PKG_VERSION")),
+                rx,
+                ry,
+                right_col_w,
+                s(20.0),
+                "Segoe UI",
+                s(12.2),
+                false,
+                pal.text_secondary,
+                255,
+                HAlign::Left,
+                false,
+            );
             ry += s(19.0);
             gfx.draw_text("Pure Rust • Win32 • DWM • GDI+", rx, ry, right_col_w, s(20.0), "Segoe UI", s(11.6), false, pal.text_secondary, 220, HAlign::Left, false);
             ry += s(32.0);
