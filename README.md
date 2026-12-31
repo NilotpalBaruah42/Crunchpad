@@ -4,6 +4,8 @@
   <img src="resources/icon.png" alt="CrunchPad icon" width="128" />
 </p>
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/crunchpad/)
+
 A fast, lightweight Windows 11 Notepad replacement built **100% in pure Rust** using native Win32, DWM, GDI+, and `RICHEDIT50W` — no Tauri, no Electron, no WebView. Compiles to a single ~950 KB native executable.
 
 ## Features
