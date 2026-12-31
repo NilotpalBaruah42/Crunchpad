@@ -1,8 +1,10 @@
 [package]
 name = "crunchpad"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Windows 11 Notepad clone in pure Rust with Brave-style tabs and tab groups"
+license = "MIT"
+repository = "https://github.com/NilotpalBaruah42/Crunchpad"
+description = "Native pure-Rust Windows 11 Notepad replacement with Brave-style tabs, tab groups, and rich formatting"
 
 [[bin]]
 name = "crunchpad"

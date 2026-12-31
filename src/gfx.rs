@@ -506,19 +506,31 @@ impl Gfx {
     }
 
     pub fn icon_notepad_logo(&self, cx: f32, cy: f32, r: f32) {
-        let x = cx - r * 0.82;
-        let y = cy - r * 0.85;
-        let w = r * 1.64;
-        let h = r * 1.72;
-        self.fill_round_rect(x, y, w, h, r * 0.28, r * 0.28, r * 0.28, r * 0.28, Rgb::new(42, 168, 224), 255);
-        self.fill_round_rect(x, y, w, h * 0.28, r * 0.28, r * 0.28, 0.0, 0.0, Rgb::new(22, 118, 168), 255);
+        // Matches CrunchPad's custom Rust-orange spiral notepad + dark gear icon!
+        let dark = Rgb::new(28, 36, 46);
+        let orange = Rgb::new(218, 78, 34);
+        let paper = Rgb::new(244, 243, 238);
+        // Subtle top gear crown
+        self.fill_circle(cx, cy - r * 0.56, r * 0.52, dark, 255);
+        self.fill_circle(cx, cy - r * 0.56, r * 0.24, paper, 255);
+        // Outer notepad frame (dark border + orange cover)
+        let x = cx - r * 0.80;
+        let y = cy - r * 0.55;
+        let w = r * 1.60;
+        let h = r * 1.50;
+        self.fill_round_rect(x, y, w, h, r * 0.26, r * 0.26, r * 0.26, r * 0.26, dark, 255);
+        self.fill_round_rect(x + r * 0.12, y + r * 0.12, w - r * 0.24, h - r * 0.24, r * 0.18, r * 0.18, r * 0.18, r * 0.18, orange, 255);
+        // Spiral rings along top
         for i in 0..3 {
-            let rx = x + w * (0.24 + i as f32 * 0.26);
-            self.fill_round_rect(rx - r * 0.08, y - r * 0.14, r * 0.16, r * 0.36, r * 0.08, r * 0.08, r * 0.08, r * 0.08, Rgb::new(235, 248, 255), 255);
+            let rx = x + w * (0.28 + i as f32 * 0.22);
+            self.fill_round_rect(rx - r * 0.07, y - r * 0.12, r * 0.14, r * 0.34, r * 0.07, r * 0.07, r * 0.07, r * 0.07, dark, 255);
         }
-        self.fill_round_rect(x + w * 0.20, y + h * 0.45, w * 0.60, r * 0.13, 1.0, 1.0, 1.0, 1.0, Rgb::new(255, 255, 255), 235);
-        self.fill_round_rect(x + w * 0.20, y + h * 0.64, w * 0.60, r * 0.13, 1.0, 1.0, 1.0, 1.0, Rgb::new(255, 255, 255), 235);
-        self.fill_round_rect(x + w * 0.20, y + h * 0.82, w * 0.38, r * 0.13, 1.0, 1.0, 1.0, 1.0, Rgb::new(255, 255, 255), 235);
+        // White paper sheet
+        self.fill_round_rect(x + r * 0.22, y + r * 0.42, w - r * 0.44, h - r * 0.62, r * 0.10, r * 0.10, r * 0.10, r * 0.10, paper, 255);
+        // Crisp notepad lines
+        self.draw_line(x + r * 0.38, y + r * 0.68, x + w - r * 0.38, y + r * 0.68, dark, 220, r * 0.11);
+        self.draw_line(x + r * 0.38, y + r * 0.94, x + w - r * 0.38, y + r * 0.94, dark, 220, r * 0.11);
+        self.draw_line(x + r * 0.38, y + r * 1.18, x + w - r * 0.56, y + r * 1.18, dark, 220, r * 0.11);
     }
 
     pub fn icon_chevron_right(&self, cx: f32, cy: f32, r: f32, color: Rgb, stroke_w: f32) {
