@@ -731,6 +731,53 @@ unsafe extern "system" fn editor_subclass_proc(
             }
             return res;
         }
+        WM_RBUTTONUP => {
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            ClientToScreen(hwnd, &mut pt);
+            let mut items = vec![
+                MenuItemSpec::action_enabled(CMD_EDIT_UNDO, "Undo", "Ctrl+Z", app.editor.can_undo()),
+                MenuItemSpec::action_enabled(CMD_EDIT_REDO, "Redo", "Ctrl+Y", app.editor.can_redo()),
+                MenuItemSpec::Separator,
+                MenuItemSpec::action(CMD_EDIT_CUT, "Cut", "Ctrl+X"),
+                MenuItemSpec::action(CMD_EDIT_COPY, "Copy", "Ctrl+C"),
+                MenuItemSpec::action(CMD_EDIT_PASTE, "Paste", "Ctrl+V"),
+                MenuItemSpec::action(CMD_EDIT_SELECT_ALL, "Select all", "Ctrl+A"),
+                MenuItemSpec::Separator,
+                MenuItemSpec::action(CMD_FMT_BOLD, "Bold", "Ctrl+B"),
+                MenuItemSpec::action(CMD_FMT_ITALIC, "Italic", "Ctrl+I"),
+                MenuItemSpec::action(
+                    CMD_FMT_HIGHLIGHT_NONE + app.state.settings.active_highlight_idx as u32,
+                    "Highlight",
+                    "Ctrl+Shift+H",
+                ),
+                MenuItemSpec::action(CMD_FMT_CLEAR, "Clear formatting", ""),
+            ];
+            if app.editor.query_format_state().in_table || app.editor.has_any_table() {
+                items.push(MenuItemSpec::Separator);
+                items.push(MenuItemSpec::submenu(
+                    "Table",
+                    vec![
+                        MenuItemSpec::action(CMD_TBL_ADD_ROW_BELOW, "Add row below", ""),
+                        MenuItemSpec::action(CMD_TBL_ADD_ROW_ABOVE, "Add row above", ""),
+                        MenuItemSpec::action(CMD_TBL_DEL_ROW, "Delete row", ""),
+                        MenuItemSpec::Separator,
+                        MenuItemSpec::action(CMD_TBL_ADD_COL_RIGHT, "Add column right", ""),
+                        MenuItemSpec::action(CMD_TBL_ADD_COL_LEFT, "Add column left", ""),
+                        MenuItemSpec::action(CMD_TBL_DEL_COL, "Delete column", ""),
+                        MenuItemSpec::Separator,
+                        MenuItemSpec::action(CMD_TBL_DELETE, "Delete entire table", ""),
+                    ],
+                ));
+            }
+            let cmd = show_popup_menu(parent, pt.x, pt.y, &items);
+            if cmd != 0 {
+                app.execute_command(cmd);
+            }
+            return 0;
+        }
         WM_DROPFILES => {
             app.handle_drop_files(wparam as HDROP);
             return 0;
@@ -1251,6 +1298,7 @@ impl AppWindow {
                     FmtBtn::Strike => self.fmt_state.strike,
                     FmtBtn::List => self.fmt_state.is_bullet || self.fmt_state.is_numbered,
                     FmtBtn::Highlight => self.fmt_state.highlighted,
+                    FmtBtn::Table => self.fmt_state.in_table,
                     FmtBtn::Heading => self.fmt_state.heading_pt > self.state.settings.font_size + 1,
                     _ => false,
                 };
@@ -1790,18 +1838,28 @@ impl AppWindow {
             FmtBtn::Strike => self.execute_command(CMD_FMT_STRIKE),
             FmtBtn::Link => self.execute_command(CMD_FMT_LINK),
             FmtBtn::Table => {
-                match show_table_picker(self.hwnd, self.hinstance, pt.x, pt.y, self.pal, self.dpi) {
-                    TablePickerChoice::Rtf(rows, cols) => {
-                        self.editor.insert_table_rtf(rows, cols, &self.pal);
-                        self.on_editor_changed();
-                        self.flash_status(&format!("Inserted {}×{} table", cols, rows));
+                if self.fmt_state.in_table || self.editor.has_any_table() {
+                    let items = vec![
+                        MenuItemSpec::action(CMD_TBL_INSERT_NEW, "Insert new table...", ""),
+                        MenuItemSpec::Separator,
+                        MenuItemSpec::action(CMD_TBL_ADD_ROW_BELOW, "Add row below", ""),
+                        MenuItemSpec::action(CMD_TBL_ADD_ROW_ABOVE, "Add row above", ""),
+                        MenuItemSpec::action(CMD_TBL_DEL_ROW, "Delete row", ""),
+                        MenuItemSpec::Separator,
+                        MenuItemSpec::action(CMD_TBL_ADD_COL_RIGHT, "Add column right", ""),
+                        MenuItemSpec::action(CMD_TBL_ADD_COL_LEFT, "Add column left", ""),
+                        MenuItemSpec::action(CMD_TBL_DEL_COL, "Delete column", ""),
+                        MenuItemSpec::Separator,
+                        MenuItemSpec::action(CMD_TBL_DELETE, "Delete entire table", ""),
+                    ];
+                    let cmd = show_popup_menu(self.hwnd, pt.x, pt.y, &items);
+                    if cmd == CMD_TBL_INSERT_NEW {
+                        self.open_table_picker_at(pt.x, pt.y);
+                    } else if cmd != 0 {
+                        self.execute_command(cmd);
                     }
-                    TablePickerChoice::Markdown(rows, cols) => {
-                        self.editor.insert_table_markdown(rows, cols);
-                        self.on_editor_changed();
-                        self.flash_status(&format!("Inserted {}×{} Markdown table", cols, rows));
-                    }
-                    TablePickerChoice::None => {}
+                } else {
+                    self.open_table_picker_at(pt.x, pt.y);
                 }
             }
             FmtBtn::Highlight => {
@@ -2341,8 +2399,39 @@ impl AppWindow {
         false
     }
 
+    fn open_table_picker_at(&mut self, sx: i32, sy: i32) {
+        match show_table_picker(self.hwnd, self.hinstance, sx, sy, self.pal, self.dpi) {
+            TablePickerChoice::Rtf(rows, cols) => {
+                self.editor.insert_table_rtf(rows, cols, &self.pal);
+                self.on_editor_changed();
+                self.flash_status(&format!("Inserted {}×{} table", cols, rows));
+            }
+            TablePickerChoice::Markdown(rows, cols) => {
+                self.editor.insert_table_markdown(rows, cols);
+                self.on_editor_changed();
+                self.flash_status(&format!("Inserted {}×{} Markdown table", cols, rows));
+            }
+            TablePickerChoice::None => {}
+        }
+    }
+
+    fn execute_table_op(&mut self, op: crate::table_ops::TableOp, label: &str) {
+        if self.editor.apply_table_op(op, &self.pal, &self.state.settings, self.dpi) {
+            self.on_fmt_change();
+            self.flash_status(label);
+        }
+    }
+
     pub fn execute_command(&mut self, cmd: u32) {
         match cmd {
+            // Table manipulation commands
+            CMD_TBL_ADD_ROW_BELOW => self.execute_table_op(crate::table_ops::TableOp::AddRowBelow, "Added row below"),
+            CMD_TBL_ADD_ROW_ABOVE => self.execute_table_op(crate::table_ops::TableOp::AddRowAbove, "Added row above"),
+            CMD_TBL_DEL_ROW => self.execute_table_op(crate::table_ops::TableOp::DeleteRow, "Deleted row"),
+            CMD_TBL_ADD_COL_RIGHT => self.execute_table_op(crate::table_ops::TableOp::AddColRight, "Added column right"),
+            CMD_TBL_ADD_COL_LEFT => self.execute_table_op(crate::table_ops::TableOp::AddColLeft, "Added column left"),
+            CMD_TBL_DEL_COL => self.execute_table_op(crate::table_ops::TableOp::DeleteCol, "Deleted column"),
+            CMD_TBL_DELETE => self.execute_table_op(crate::table_ops::TableOp::DeleteTable, "Deleted table"),
             // Formatting commands
             CMD_FMT_BOLD => { self.editor.toggle_bold(); self.on_fmt_change(); }
             CMD_FMT_ITALIC => { self.editor.toggle_italic(); self.on_fmt_change(); }

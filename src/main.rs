@@ -10,6 +10,7 @@ mod popup_menu;
 mod settings_page;
 mod state;
 mod tab_bar;
+mod table_ops;
 mod theme;
 mod window;
 

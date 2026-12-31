@@ -180,6 +180,7 @@ pub struct FormatState {
     pub heading_pt: i32,
     pub is_bullet: bool,
     pub is_numbered: bool,
+    pub in_table: bool,
 }
 
 pub fn highlight_palette(dark: bool) -> [(u8, &'static str, Rgb); 6] {
@@ -315,16 +316,22 @@ impl Editor {
 
     pub fn set_bounds(&self, x: i32, y: i32, w: i32, h: i32, visible: bool) {
         unsafe {
-            SetWindowPos(
-                self.hwnd,
-                ptr::null_mut(),
-                x,
-                y,
-                w.max(1),
-                h.max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            if visible {
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    w.max(32),
+                    h.max(32),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                ShowWindow(self.hwnd, SW_SHOW);
+            } else {
+                // CRITICAL: Never shrink RICHEDIT50W to 1x1 — Msftedit.dll can crash inside
+                // table layout (0xc000041d) when resizing a wide RTF table to 1px!
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -438,6 +445,7 @@ impl Editor {
     }
 
     pub fn set_rtf(&mut self, rtf: &str) {
+        let trimmed = rtf.trim_end_matches('\0');
         let prev = self.suppressing_change;
         self.suppressing_change = true;
         unsafe {
@@ -451,6 +459,9 @@ impl Editor {
                 cb: i32,
                 pcb: *mut i32,
             ) -> u32 {
+                if cookie == 0 || buf.is_null() || pcb.is_null() {
+                    return 1;
+                }
                 let st = &mut *(cookie as *mut StreamInState);
                 let remain = st.bytes.len().saturating_sub(st.pos);
                 let take = remain.min(cb.max(0) as usize);
@@ -462,7 +473,7 @@ impl Editor {
                 0
             }
             let mut st = StreamInState {
-                bytes: rtf.as_bytes(),
+                bytes: trimmed.as_bytes(),
                 pos: 0,
             };
             let mut es = EditStream {
@@ -477,6 +488,7 @@ impl Editor {
     }
 
     pub fn insert_rtf_at_selection(&self, rtf: &str) {
+        let trimmed = rtf.trim_end_matches('\0');
         unsafe {
             struct StreamInState<'a> {
                 bytes: &'a [u8],
@@ -488,6 +500,9 @@ impl Editor {
                 cb: i32,
                 pcb: *mut i32,
             ) -> u32 {
+                if cookie == 0 || buf.is_null() || pcb.is_null() {
+                    return 1;
+                }
                 let st = &mut *(cookie as *mut StreamInState);
                 let remain = st.bytes.len().saturating_sub(st.pos);
                 let take = remain.min(cb.max(0) as usize);
@@ -499,7 +514,7 @@ impl Editor {
                 0
             }
             let mut st = StreamInState {
-                bytes: rtf.as_bytes(),
+                bytes: trimmed.as_bytes(),
                 pos: 0,
             };
             let mut es = EditStream {
@@ -524,12 +539,15 @@ impl Editor {
                 cb: i32,
                 pcb: *mut i32,
             ) -> u32 {
+                if cookie == 0 || pcb.is_null() {
+                    return 1;
+                }
                 let out = &mut *(cookie as *mut Vec<u8>);
-                if cb > 0 {
+                if cb > 0 && !buf.is_null() {
                     let slice = std::slice::from_raw_parts(buf, cb as usize);
                     out.extend_from_slice(slice);
                 }
-                *pcb = cb;
+                *pcb = cb.max(0);
                 0
             }
             let mut out: Vec<u8> = Vec::with_capacity(512);
@@ -539,6 +557,9 @@ impl Editor {
                 pfn_callback: Some(write_cb),
             };
             SendMessageW(self.hwnd, EM_STREAMOUT, SF_RTF, &mut es as *mut _ as isize);
+            while out.last() == Some(&0) {
+                out.pop();
+            }
             String::from_utf8_lossy(&out).into_owned()
         }
     }
@@ -600,6 +621,8 @@ impl Editor {
             SendMessageW(self.hwnd, EM_GETPARAFORMAT, 0, &mut pf as *mut _ as isize);
 
             let highlighted = (cf.dw_effects & CFE_AUTOBACKCOLOR) == 0 && (cf.dw_mask & CFM_BACKCOLOR) != 0;
+            // PFE_TABLE (0x0008) / PFE_TABLEROWDELIMITER (0x1000) indicate caret is inside a RichEdit table
+            let in_table = (pf.w_effects & 0x0008) != 0 || (pf.w_effects & 0x1000) != 0;
             FormatState {
                 bold: (cf.dw_effects & CFE_BOLD) != 0,
                 italic: (cf.dw_effects & CFE_ITALIC) != 0,
@@ -609,6 +632,7 @@ impl Editor {
                 heading_pt: cf.y_height / 20,
                 is_bullet: pf.w_numbering == PFN_BULLET,
                 is_numbered: pf.w_numbering == PFN_ARABIC,
+                in_table,
             }
         }
     }
@@ -726,54 +750,69 @@ impl Editor {
     }
 
     /// Inserts a genuine bordered, header-shaded RTF table right into RichEdit!
+    /// Uses dynamic width fitting the actual editor width (never drifts off-screen!).
     pub fn insert_table_rtf(&self, rows: usize, cols: usize, pal: &Palette) {
-        let rows = rows.clamp(1, 12);
-        let cols = cols.clamp(1, 8);
-        let cell_w = (8640 / cols.max(1)).max(1100);
-
-        let fg = pal.editor_fg;
-        let brd = if pal.dark {
-            Rgb::new(98, 98, 108)
-        } else {
-            Rgb::new(186, 192, 204)
-        };
-        let hdr_bg = if pal.dark {
-            Rgb::new(56, 56, 66)
-        } else {
-            Rgb::new(234, 238, 245)
-        };
-
-        let mut rtf = format!(
-            "{{\\rtf1\\ansi\\deff0{{\\colortbl;\\red{}\\green{}\\blue{};\\red{}\\green{}\\blue{};\\red{}\\green{}\\blue{};}}",
-            fg.r, fg.g, fg.b,
-            brd.r, brd.g, brd.b,
-            hdr_bg.r, hdr_bg.g, hdr_bg.b
-        );
-
-        for r in 0..rows {
-            rtf.push_str("\\trowd\\trgaph108\\trleft0");
-            for c in 0..cols {
-                let right = (c + 1) * cell_w;
-                if r == 0 {
-                    rtf.push_str("\\clcbpat3");
-                }
-                rtf.push_str(&format!(
-                    "\\clbrdrt\\brdrs\\brdrw15\\brdrcf2\\clbrdrl\\brdrs\\brdrw15\\brdrcf2\\clbrdrb\\brdrs\\brdrw15\\brdrcf2\\clbrdrr\\brdrs\\brdrw15\\brdrcf2\\cellx{}",
-                    right
-                ));
-            }
-            for c in 0..cols {
-                if r == 0 {
-                    rtf.push_str(&format!("\\intbl\\cf1\\b Column {}\\b0\\cell", c + 1));
-                } else {
-                    rtf.push_str("\\intbl\\cf1  \\cell");
-                }
-            }
-            rtf.push_str("\\row");
+        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc);
         }
-        rtf.push_str("\\pard\\par}");
+        let px_w = (rc.right - rc.left - 80).max(360) as usize;
+        let twips = (px_w * 12).clamp(4800, 12000);
+        let rtf = crate::table_ops::build_new_table_rtf(rows, cols, twips, pal.dark, pal.editor_fg);
         self.insert_rtf_at_selection(&rtf);
         self.focus();
+    }
+
+    pub fn has_any_table(&self) -> bool {
+        let rtf = self.get_rtf();
+        !crate::table_ops::find_tables(&rtf).is_empty()
+    }
+
+    /// Perform Add/Delete Row, Add/Delete Column, or Delete Table on the active (or nearest) RTF table!
+    pub fn apply_table_op(
+        &mut self,
+        op: crate::table_ops::TableOp,
+        pal: &Palette,
+        settings: &Settings,
+        dpi: u32,
+    ) -> bool {
+        let rtf = self.get_rtf();
+        let tables = crate::table_ops::find_tables(&rtf);
+        if tables.is_empty() {
+            return false;
+        }
+        let tbl_idx = 0usize;
+        let tbl = &tables[tbl_idx];
+        // Infer best row & column from caret position inside the table (defaults cleanly to last row/col)
+        let (row_idx, col_idx) = self.estimate_caret_table_cell(tbl);
+        if let Some(new_rtf) = crate::table_ops::apply_table_op(
+            &rtf,
+            tbl_idx,
+            row_idx,
+            col_idx,
+            op,
+            pal.dark,
+            pal.editor_fg,
+        ) {
+            self.set_rtf(&new_rtf);
+            self.apply_theme_and_font(pal, settings, dpi);
+            self.focus();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn estimate_caret_table_cell(&self, tbl: &crate::table_ops::TableInfo) -> (usize, usize) {
+        // Use caret line relative to first visible table line as a reliable heuristic
+        let (line, col) = self.caret_line_col();
+        let r = ((line - 1).max(0) as usize).min(tbl.rows.len().saturating_sub(1));
+        let c = if col > 1 {
+            ((col as usize) / 10).min(tbl.col_count.saturating_sub(1))
+        } else {
+            tbl.col_count.saturating_sub(1)
+        };
+        (r, c)
     }
 
     pub fn insert_table_markdown(&self, rows: usize, cols: usize) {
