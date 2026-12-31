@@ -26,9 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
     MessageBoxW, RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, CS_DROPSHADOW, ES_AUTOHSCROLL, GWLP_USERDATA, IDNO, IDYES,
-    MB_ICONQUESTION, MB_YESNOCANCEL, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    MB_ICONQUESTION, MB_YESNOCANCEL, MSG, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +261,23 @@ pub fn print_text(hwnd: HWND, title: &str, text: &str, settings: &Settings) {
     }
 }
 
+/// Returns true if a mouse click landed outside the popup (and its child edit box),
+/// enabling instant Chrome/Brave-style light-dismiss on click outside!
+unsafe fn is_click_outside(popup: HWND, child: HWND, msg: &MSG) -> bool {
+    let is_btn_down = matches!(
+        msg.message,
+        0x0201 /* WM_LBUTTONDOWN */
+            | 0x0204 /* WM_RBUTTONDOWN */
+            | 0x0207 /* WM_MBUTTONDOWN */
+            | 0x00A1 /* WM_NCLBUTTONDOWN */
+            | 0x00A4 /* WM_NCRBUTTONDOWN */
+    );
+    if !is_btn_down {
+        return false;
+    }
+    msg.hwnd != popup && (child.is_null() || msg.hwnd != child)
+}
+
 fn enable_rounded_dark_window(hwnd: HWND, dark: bool) {
     unsafe {
         let dark_val: i32 = if dark { 1 } else { 0 };
@@ -398,6 +415,7 @@ pub fn show_text_prompt(
 
         EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         SetFocus(edit);
         InvalidateRect(hwnd, ptr::null(), 0);
 
@@ -673,6 +691,8 @@ struct GroupEditorState {
     hover_idx: i32,
     result: GroupEditAction,
     done: bool,
+    activated: bool,
+    opened_at: u64,
     is_new: bool,
 }
 
@@ -739,6 +759,8 @@ pub fn show_group_editor_dialog(
             hover_idx: -1,
             result: GroupEditAction::Cancel,
             done: false,
+            activated: false,
+            opened_at: windows_sys::Win32::System::SystemInformation::GetTickCount64(),
             is_new,
         });
 
@@ -777,13 +799,20 @@ pub fn show_group_editor_dialog(
         st.edit_hwnd = edit;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *st as *mut _ as isize);
 
-        EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         SetFocus(edit);
         InvalidateRect(hwnd, ptr::null(), 0);
 
         let mut msg: MSG = std::mem::zeroed();
         while !st.done && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if is_click_outside(hwnd, st.edit_hwnd, &msg) {
+                st.result = GroupEditAction::Cancel;
+                st.done = true;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                break;
+            }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam == VK_ESCAPE as usize {
                     st.result = GroupEditAction::Cancel;
@@ -805,11 +834,9 @@ pub fn show_group_editor_dialog(
             }
         }
 
-        EnableWindow(parent, 1);
         DestroyWindow(hwnd);
         DeleteObject(font);
         DeleteObject(edit_brush);
-        SetFocus(parent);
         st.result
     }
 }
@@ -1036,6 +1063,20 @@ unsafe extern "system" fn group_editor_wndproc(
             }
             0
         }
+        WM_ACTIVATE => {
+            let active = (wparam & 0xFFFF) != 0;
+            if active {
+                st.activated = true;
+            } else if st.activated {
+                let elapsed = windows_sys::Win32::System::SystemInformation::GetTickCount64()
+                    .saturating_sub(st.opened_at);
+                let other = lparam as HWND;
+                if elapsed > 120 && other != st.edit_hwnd {
+                    st.done = true;
+                }
+            }
+            0
+        }
         WM_CLOSE => {
             st.done = true;
             0
@@ -1081,6 +1122,8 @@ struct TabSearchState {
     scroll: usize,
     result: TabSearchChoice,
     done: bool,
+    activated: bool,
+    opened_at: u64,
 }
 
 pub fn show_tab_search_dialog(
@@ -1200,6 +1243,8 @@ pub fn show_tab_search_dialog(
             scroll: 0,
             result: TabSearchChoice::None,
             done: false,
+            activated: false,
+            opened_at: windows_sys::Win32::System::SystemInformation::GetTickCount64(),
         });
         rebuild_search_rows(&mut st, "");
 
@@ -1237,13 +1282,19 @@ pub fn show_tab_search_dialog(
         st.edit_hwnd = edit;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *st as *mut _ as isize);
 
-        EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         SetFocus(edit);
         InvalidateRect(hwnd, ptr::null(), 0);
 
         let mut msg: MSG = std::mem::zeroed();
         while !st.done && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if is_click_outside(hwnd, st.edit_hwnd, &msg) {
+                st.done = true;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                break;
+            }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam == VK_ESCAPE as usize {
                     st.done = true;
@@ -1280,11 +1331,9 @@ pub fn show_tab_search_dialog(
             }
         }
 
-        EnableWindow(parent, 1);
         DestroyWindow(hwnd);
         DeleteObject(font);
         DeleteObject(edit_brush);
-        SetFocus(parent);
         st.result
     }
 }
@@ -1549,6 +1598,20 @@ unsafe extern "system" fn tab_search_wndproc(
                     st.result = clone_choice(&st.visible_rows[idx].choice);
                     st.done = true;
                     return 0;
+                }
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            let active = (wparam & 0xFFFF) != 0;
+            if active {
+                st.activated = true;
+            } else if st.activated {
+                let elapsed = windows_sys::Win32::System::SystemInformation::GetTickCount64()
+                    .saturating_sub(st.opened_at);
+                let other = lparam as HWND;
+                if elapsed > 120 && other != st.edit_hwnd {
+                    st.done = true;
                 }
             }
             0
@@ -1844,6 +1907,8 @@ struct TablePickerState {
     hover_md: bool,
     insert_md: bool,
     done: bool,
+    activated: bool,
+    opened_at: u64,
 }
 
 pub enum TablePickerChoice {
@@ -1896,6 +1961,8 @@ pub fn show_table_picker(
             hover_md: false,
             insert_md: false,
             done: false,
+            activated: false,
+            opened_at: windows_sys::Win32::System::SystemInformation::GetTickCount64(),
         });
 
         let hwnd = CreateWindowExW(
@@ -1913,12 +1980,18 @@ pub fn show_table_picker(
             &mut *st as *mut _ as *const _,
         );
         enable_rounded_dark_window(hwnd, pal.dark);
-        EnableWindow(parent, 0);
         ShowWindow(hwnd, SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, ptr::null(), 0);
 
         let mut msg: MSG = std::mem::zeroed();
         while !st.done && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if is_click_outside(hwnd, ptr::null_mut(), &msg) {
+                st.done = true;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                break;
+            }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
                 st.done = true;
                 break;
@@ -1927,9 +2000,7 @@ pub fn show_table_picker(
             DispatchMessageW(&msg);
         }
 
-        EnableWindow(parent, 1);
         DestroyWindow(hwnd);
-        SetFocus(parent);
         match (st.selected, st.insert_md) {
             (Some((r, c)), true) => TablePickerChoice::Markdown(r, c),
             (Some((r, c)), false) => TablePickerChoice::Rtf(r, c),
@@ -2040,6 +2111,19 @@ unsafe extern "system" fn table_picker_wndproc(
                 st.done = true;
             } else {
                 st.done = true;
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            let active = (wparam & 0xFFFF) != 0;
+            if active {
+                st.activated = true;
+            } else if st.activated {
+                let elapsed = windows_sys::Win32::System::SystemInformation::GetTickCount64()
+                    .saturating_sub(st.opened_at);
+                if elapsed > 120 {
+                    st.done = true;
+                }
             }
             0
         }

@@ -12,6 +12,7 @@ mod state;
 mod tab_bar;
 mod table_ops;
 mod theme;
+mod tooltip;
 mod window;
 
 use std::ptr;

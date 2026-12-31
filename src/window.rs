@@ -18,6 +18,7 @@ use crate::tab_bar::{
 use crate::theme::{
     apply_uxtheme_dark_mode, scale_dpi, scale_dpi_f, to_wide, Palette, Rgb,
 };
+use crate::tooltip::TooltipPopup;
 use std::fs;
 use std::path::Path;
 use std::ptr;
@@ -126,6 +127,8 @@ pub struct AppWindow {
     pub tooltip_text: String,
     pub tooltip_rect: RectF,
     pub show_tooltip: bool,
+    pub tooltip: TooltipPopup,
+    pub popup_open: bool,
 }
 
 pub fn create_main_window(hinstance: HINSTANCE, initial_files: Vec<String>) -> HWND {
@@ -151,7 +154,11 @@ pub fn create_main_window(hinstance: HINSTANCE, initial_files: Vec<String>) -> H
         apply_uxtheme_dark_mode(pal.dark);
 
         let (x, y, w, h, maximized) = if let Some(ref b) = state.settings.window_bounds {
-            (b.x, b.y, b.width.max(560), b.height.max(380), b.maximized)
+            if b.x > -10000 && b.y > -10000 && b.width >= 400 && b.height >= 260 {
+                (b.x, b.y, b.width.max(560), b.height.max(380), b.maximized)
+            } else {
+                (150, 100, 1120, 720, false)
+            }
         } else {
             (150, 100, 1120, 720, false)
         };
@@ -243,6 +250,7 @@ unsafe extern "system" fn main_wndproc(
         let input_brush = CreateSolidBrush(pal.input_bg.colorref());
         let tab_layout = compute_layout(&state, 1000, dpi, 0.0, None);
         let settings_page = SettingsPage::new(&state.settings);
+        let tooltip = TooltipPopup::create(hwnd, hinstance, pal, dpi);
 
         let app = Box::new(AppWindow {
             hwnd,
@@ -276,6 +284,8 @@ unsafe extern "system" fn main_wndproc(
             tooltip_text: String::new(),
             tooltip_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
             show_tooltip: false,
+            tooltip,
+            popup_open: false,
         });
 
         // CRITICAL: Publish AppWindow pointer FIRST before sending any messages to child controls!
@@ -337,8 +347,11 @@ unsafe extern "system" fn main_wndproc(
         WM_NCHITTEST => app.handle_nchittest(lparam),
         WM_ACTIVATE => {
             app.window_active = (wparam & 0xFFFF) != 0;
+            if !app.window_active {
+                app.tooltip.hide();
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
-            if app.window_active && !app.in_settings {
+            if app.window_active && !app.in_settings && !app.popup_open {
                 app.editor.focus();
             }
             0
@@ -396,6 +409,7 @@ unsafe extern "system" fn main_wndproc(
             ) {
                 app.hover.target = HitTarget::None;
                 app.pressed_caption = None;
+                app.tooltip.hide();
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -464,6 +478,7 @@ unsafe extern "system" fn main_wndproc(
             app.find_bar.hovered = FindHit::None;
             app.settings_page.hover_id = 0;
             app.show_tooltip = false;
+            app.tooltip.hide();
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -916,6 +931,7 @@ impl AppWindow {
         self.sync_active_doc_from_editor();
         self.in_settings = true;
         self.show_tooltip = false;
+        self.tooltip.hide();
         self.settings_page.sync_targets(&self.state.settings, true);
         self.relayout();
         unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); }
@@ -1186,7 +1202,7 @@ impl AppWindow {
                         self.draw_status_bar(&gfx, w, h - sb_h, sb_h);
                     }
 
-                    if self.show_tooltip && !self.tooltip_text.is_empty() {
+                    if false && self.show_tooltip && !self.tooltip_text.is_empty() {
                         let tw = gfx
                             .measure_text_width(&self.tooltip_text, "Segoe UI", s(11.2), false)
                             .min(w as f32 - s(24.0))
@@ -1444,6 +1460,11 @@ impl AppWindow {
             if self.settings_page.hover_id != 0 {
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)); }
             }
+            if self.settings_page.hover_id == 999 {
+                self.show_tip_at("Back to editor (Esc)", self.settings_page.back_rect);
+            } else {
+                self.tooltip.hide();
+            }
             if dirty { unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); } }
             return;
         }
@@ -1491,6 +1512,7 @@ impl AppWindow {
                     }
                 } else {
                     self.show_tooltip = false;
+        self.tooltip.hide();
                 }
             }
         }
@@ -1548,7 +1570,76 @@ impl AppWindow {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)); }
         }
 
+        // Floating unclipped tooltips for all header, formatting toolbar, and tab bar buttons!
+        match new_mh {
+            MenuBarHit::Settings => self.show_tip_at("Settings", self.gear_rect),
+            MenuBarHit::Fmt(btn) => {
+                if let Some(&(_, r)) = self.fmt_rects.iter().find(|(b, _)| *b == btn) {
+                    let tip = match btn {
+                        FmtBtn::Heading => "Heading style (Ctrl+Alt+1–6)",
+                        FmtBtn::List => "Lists (Ctrl+Shift+L)",
+                        FmtBtn::Bold => "Bold (Ctrl+B)",
+                        FmtBtn::Italic => "Italic (Ctrl+I)",
+                        FmtBtn::Strike => "Strikethrough (Ctrl+Shift+X)",
+                        FmtBtn::Link => "Insert link (Ctrl+K)",
+                        FmtBtn::Table => if self.fmt_state.in_table { "Table options" } else { "Table" },
+                        FmtBtn::Highlight => "Highlight text (Ctrl+Shift+H)",
+                        FmtBtn::Clear => "Clear formatting",
+                    };
+                    self.show_tip_at(tip, r);
+                }
+            }
+            MenuBarHit::Menu(i) => {
+                let tip = match i {
+                    0 => "File menu (Alt+F)",
+                    1 => "Edit menu (Alt+E)",
+                    _ => "View menu (Alt+V)",
+                };
+                self.show_tip_at(tip, self.menu_rects[i]);
+            }
+            MenuBarHit::None => match new_hover {
+                HitTarget::NewTab => self.show_tip_at("New tab (Ctrl+N)", self.tab_layout.plus_rect),
+                HitTarget::TabSearch => self.show_tip_at("Search tabs (Ctrl+Shift+A)", self.tab_layout.search_rect),
+                HitTarget::Minimize => self.show_tip_at("Minimize", self.tab_layout.min_rect),
+                HitTarget::Maximize => {
+                    let maximized = unsafe { IsZoomed(self.hwnd) != 0 };
+                    self.show_tip_at(if maximized { "Restore" } else { "Maximize" }, self.tab_layout.max_rect);
+                }
+                HitTarget::Close => self.show_tip_at("Close", self.tab_layout.close_rect),
+                HitTarget::GroupChip(gid) => {
+                    if let Some(chip) = self.tab_layout.group_chips.iter().find(|c| c.group_id == gid) {
+                        let name = self.state.find_group(gid).map(|g| g.name.as_str()).unwrap_or("Group");
+                        self.show_tip_at(&format!("{} — click to toggle, right-click to edit", name), chip.rect);
+                    }
+                }
+                HitTarget::TabClose(idx) => {
+                    if let Some(t) = self.tab_layout.tabs.iter().find(|t| t.doc_idx == idx) {
+                        if let Some(cr) = t.close_rect {
+                            self.show_tip_at("Close tab (Ctrl+W)", cr);
+                        }
+                    }
+                }
+                HitTarget::Tab(idx) if self.state.settings.tab_hover_preview => {
+                    if let Some(t) = self.tab_layout.tabs.iter().find(|t| t.doc_idx == idx) {
+                        if !self.tooltip_text.is_empty() {
+                            self.show_tip_at(&self.tooltip_text.clone(), t.rect);
+                        }
+                    }
+                }
+                _ => self.tooltip.hide(),
+            },
+        }
+
         if dirty { unsafe { InvalidateRect(self.hwnd, ptr::null(), 0); } }
+    }
+
+    fn show_tip_at(&mut self, text: &str, r: RectF) {
+        let mut pt = POINT {
+            x: (r.x + r.w * 0.5).round() as i32,
+            y: (r.y + r.h).round() as i32 + scale_dpi(6, self.dpi),
+        };
+        unsafe { ClientToScreen(self.hwnd, &mut pt); }
+        self.tooltip.show(text, pt.x, pt.y, self.pal, self.dpi);
     }
 
     fn handle_lbutton_down(&mut self, x: i32, y: i32) {
@@ -1562,6 +1653,7 @@ impl AppWindow {
         }
 
         self.show_tooltip = false;
+        self.tooltip.hide();
 
         match hit_test(&self.tab_layout, fx, fy, self.dpi) {
             HitTarget::NewTab => { self.execute_command(CMD_FILE_NEW_TAB); return; }
@@ -1803,6 +1895,7 @@ impl AppWindow {
     }
 
     fn handle_format_button(&mut self, btn: FmtBtn, r: RectF) {
+        self.tooltip.hide();
         let mut pt = POINT { x: r.x as i32, y: (r.y + r.h + 2.0) as i32 };
         unsafe { ClientToScreen(self.hwnd, &mut pt); }
 
@@ -1838,6 +1931,7 @@ impl AppWindow {
             FmtBtn::Strike => self.execute_command(CMD_FMT_STRIKE),
             FmtBtn::Link => self.execute_command(CMD_FMT_LINK),
             FmtBtn::Table => {
+                self.tooltip.hide();
                 if self.fmt_state.in_table || self.editor.has_any_table() {
                     let items = vec![
                         MenuItemSpec::action(CMD_TBL_INSERT_NEW, "Insert new table...", ""),
@@ -2188,7 +2282,10 @@ impl AppWindow {
     fn edit_group_popover(&mut self, gid: u64, anchor_x: i32, anchor_y: i32) {
         let Some(g) = self.state.find_group(gid) else { return; };
         let (name, color) = (g.name.clone(), g.color);
-        match show_group_editor_dialog(self.hwnd, self.hinstance, &name, color, false, anchor_x, anchor_y, self.pal, self.dpi) {
+        self.popup_open = true;
+        let act = show_group_editor_dialog(self.hwnd, self.hinstance, &name, color, false, anchor_x, anchor_y, self.pal, self.dpi);
+        self.popup_open = false;
+        match act {
             GroupEditAction::Save { name, color } => {
                 if let Some(gr) = self.state.find_group_mut(gid) { gr.name = name; gr.color = color; }
                 self.last_dirty_save = true;
@@ -2288,13 +2385,17 @@ impl AppWindow {
     }
 
     fn open_tab_search(&mut self) {
+        self.tooltip.hide();
         self.sync_active_doc_from_editor();
         let mut pt = POINT {
             x: self.tab_layout.search_rect.x as i32 - scale_dpi(120, self.dpi),
             y: titlebar_height(self.dpi) + scale_dpi(4, self.dpi),
         };
         unsafe { ClientToScreen(self.hwnd, &mut pt); }
-        match show_tab_search_dialog(self.hwnd, self.hinstance, &self.state, pt.x, pt.y, self.pal, self.dpi) {
+        self.popup_open = true;
+        let choice = show_tab_search_dialog(self.hwnd, self.hinstance, &self.state, pt.x, pt.y, self.pal, self.dpi);
+        self.popup_open = false;
+        match choice {
             TabSearchChoice::SwitchTab(idx) => {
                 if let Some(gid) = self.state.docs.get(idx).and_then(|d| d.group_id) {
                     if let Some(g) = self.state.find_group_mut(gid) { g.collapsed = false; }
@@ -2400,7 +2501,10 @@ impl AppWindow {
     }
 
     fn open_table_picker_at(&mut self, sx: i32, sy: i32) {
-        match show_table_picker(self.hwnd, self.hinstance, sx, sy, self.pal, self.dpi) {
+        self.popup_open = true;
+        let choice = show_table_picker(self.hwnd, self.hinstance, sx, sy, self.pal, self.dpi);
+        self.popup_open = false;
+        match choice {
             TablePickerChoice::Rtf(rows, cols) => {
                 self.editor.insert_table_rtf(rows, cols, &self.pal);
                 self.on_editor_changed();
@@ -2692,7 +2796,10 @@ impl AppWindow {
                 let default_col = self.state.next_group_color();
                 let mut pt = POINT { x: scale_dpi(180, self.dpi), y: titlebar_height(self.dpi) + 6 };
                 unsafe { ClientToScreen(self.hwnd, &mut pt); }
-                if let GroupEditAction::Save { name, color } = show_group_editor_dialog(self.hwnd, self.hinstance, "Notes", default_col, true, pt.x, pt.y, self.pal, self.dpi) {
+                self.popup_open = true;
+                let act = show_group_editor_dialog(self.hwnd, self.hinstance, "Notes", default_col, true, pt.x, pt.y, self.pal, self.dpi);
+                self.popup_open = false;
+                if let GroupEditAction::Save { name, color } = act {
                     let gid = self.state.create_group(name, Some(color));
                     let doc = self.state.active_doc_mut();
                     doc.pinned = false;
@@ -3111,17 +3218,23 @@ impl AppWindow {
 
     fn capture_window_bounds(&mut self) {
         unsafe {
+            // Never overwrite valid window bounds with minimized (-32000, -32000) coordinates!
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(self.hwnd) != 0 {
+                return;
+            }
             let maximized = IsZoomed(self.hwnd) != 0;
             if !maximized {
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 GetWindowRect(self.hwnd, &mut rc);
-                self.state.settings.window_bounds = Some(crate::state::WindowBounds {
-                    x: rc.left,
-                    y: rc.top,
-                    width: rc.right - rc.left,
-                    height: rc.bottom - rc.top,
-                    maximized: false,
-                });
+                if rc.left > -10000 && rc.top > -10000 && (rc.right - rc.left) >= 400 && (rc.bottom - rc.top) >= 260 {
+                    self.state.settings.window_bounds = Some(crate::state::WindowBounds {
+                        x: rc.left,
+                        y: rc.top,
+                        width: rc.right - rc.left,
+                        height: rc.bottom - rc.top,
+                        maximized: false,
+                    });
+                }
             } else if let Some(ref mut b) = self.state.settings.window_bounds {
                 b.maximized = true;
             }
